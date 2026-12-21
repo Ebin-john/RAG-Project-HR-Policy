@@ -1,0 +1,249 @@
+# HR Policy RAG Chatbot
+
+A full-stack **Retrieval-Augmented Generation (RAG)** chatbot that answers employee questions about an HR policy document. It retrieves the most relevant passages from a company PDF (currently an *Inox Consultancy HR / Leave Policy* draft) and uses **Google Gemini** to turn them into a conversational answer, citing the exact PDF page(s) it used.
+
+The app is two decoupled services:
+
+- **`backend/`** — a **FastAPI** server that owns the RAG pipeline (PDF ingestion, embeddings, vector search, LLM call) and exposes it over HTTP, including a token-streaming endpoint.
+- **`frontend/`** — a **Next.js / React** chat UI that talks to the backend, streams the answer live, shows source citations, and keeps a local chat history.
+
+---
+
+## 1. What the application does (features)
+
+- **Ask natural-language questions about the HR policy PDF** (leave types, working hours, grievance process, exit/separation, etc.) and get an answer grounded in the document's actual text.
+- **Live streaming responses** — the assistant's answer appears token-by-token as it's generated (like a typical chat product), instead of waiting for the full response.
+- **Source citations** — every answer shows the PDF page number(s) and the exact text snippet(s) the model used, in a collapsible "Sources" panel, so the answer can be verified against the source document.
+- **Multi-turn chat with local history** — conversations are auto-saved to the browser's `localStorage`. A sidebar lets you start a new chat, revisit, search, rename, or delete past conversations. (History is per-browser only — nothing is persisted on the server.)
+- **Starter prompts** — on an empty chat, suggested questions are shown to help the user get started.
+- **Markdown rendering** — assistant answers support Markdown (lists, tables, bold, etc.) via `react-markdown` + GFM.
+- **Light/dark theme toggle**, with the choice remembered in `localStorage`.
+- **Automatic index rebuilds** — if the source PDF is replaced or edited, the backend detects the change (via a SHA-256 hash) and rebuilds its search index automatically on the next startup; otherwise it reuses the cached index instantly.
+
+---
+
+## 2. Architecture
+
+```
+┌────────────────────────────┐        HTTP / SSE         ┌──────────────────────────────────┐
+│  Next.js frontend           │  ────────────────────▶   │  FastAPI backend                  │
+│  (frontend/, :3000)         │   POST /chat/stream       │  (backend/, :8000)                │
+│                              │   POST /chat              │                                    │
+│  ChatApp → ChatWindow        │   GET  /health            │  rag_engine.py (RAG pipeline)     │
+│   → MessageBubble            │  ◀────────────────────   │  FAISS vector store                │
+│   → SourcesPanel             │   answer tokens + pages   │  HuggingFace embeddings            │
+│  HistoryPanel (localStorage) │   & text snippets          │  Gemini LLM (via LangChain)        │
+└────────────────────────────┘                           │  SHA-256 based auto re-index       │
+                                                           └──────────────────────────────────┘
+```
+
+Request flow for a question:
+
+1. The user types a question in the browser (`ChatWindow`).
+2. The frontend `POST`s it to `backend`'s `/chat/stream` endpoint and opens a **Server-Sent Events (SSE)** stream (`lib/api.ts`).
+3. The backend's RAG chain (`rag_engine.py`) embeds the question, retrieves the top-matching chunks of the HR policy PDF from **FAISS**, and sends them plus the question to **Gemini**.
+4. As Gemini generates the answer, the backend streams it back as `token` events; once generation is complete it sends one `sources` event (the PDF pages/snippets actually used) and a final `done` event.
+5. The frontend appends each token to the current assistant bubble in real time, then renders the sources panel once the `sources` event arrives.
+6. The finished conversation is auto-saved to `localStorage` so it reappears in the history sidebar.
+
+---
+
+## 3. Backend (`backend/`)
+
+**Stack:** FastAPI, LangChain (1.x), FAISS, HuggingFace Sentence-Transformers, Google Gemini (`langchain-google-genai`).
+
+```
+backend/
+├─ app/
+│  ├─ main.py          # FastAPI app: routes, CORS, startup lifecycle
+│  ├─ rag_engine.py     # The RAG pipeline itself (ingestion + retrieval + generation)
+│  ├─ schemas.py        # Pydantic request/response models
+│  └─ config.py         # Env vars, file paths, model names, chunking params
+├─ Inox_Consultancy_HR_Policy_Draft.pdf   # Source document the chatbot answers from
+├─ faiss_store/         # Persisted FAISS index + a hash file (auto-generated, git-ignored)
+├─ requirements.txt
+└─ .env                 # GOOGLE_API_KEY (not committed)
+```
+
+### 3.1 Configuration (`app/config.py`)
+
+- Loads `GOOGLE_API_KEY` from `backend/.env`.
+- Defines the source PDF path, the FAISS index folder, and the embedding/LLM model names:
+  - Embeddings: `sentence-transformers/all-MiniLM-L6-v2` (runs locally, no API call).
+  - LLM: Gemini, via `ChatGoogleGenerativeAI` (model configurable; the deployed config currently targets a Gemini Flash-Lite model).
+  - `CHUNK_SIZE` / `CHUNK_OVERLAP` for text splitting, and `RETRIEVER_K` (how many chunks are retrieved per question).
+- `FRONTEND_ORIGIN` controls which origin is allowed through CORS (defaults to `http://localhost:3000`).
+
+### 3.2 RAG pipeline (`app/rag_engine.py`)
+
+This is the core of the application, built once at server startup (`init_engine()`, called from `main.py`'s FastAPI `lifespan` hook):
+
+1. **Change detection** — compute a SHA-256 hash of the current PDF and compare it to the hash saved from the last build (`faiss_store/source_pdf.sha256`).
+2. **Index reuse or rebuild:**
+   - If the hash matches and a FAISS index already exists, it's loaded straight from disk (fast startup, no re-embedding).
+   - Otherwise (first run, or the PDF changed): load the PDF with `PyPDFLoader`, split it into overlapping chunks with `RecursiveCharacterTextSplitter`, embed every chunk with the HuggingFace model, build a new FAISS vector index, and persist both the index and the new hash.
+3. **Chain assembly** — a retriever (`vectorstore.as_retriever`) is wrapped together with a Gemini chat model and a prompt template into a LangChain **retrieval chain** (`create_retrieval_chain` + `create_stuff_documents_chain`). The prompt instructs the model to answer from the retrieved context, falling back to general knowledge if the context is insufficient.
+4. **Answering:**
+   - `answer(question)` — runs the chain synchronously and returns `{ answer, sources }` (used by `/chat`).
+   - `stream_answer(question)` — runs the chain in streaming mode, yielding `token` events as text is generated, then a `sources` event with the page numbers/snippets of the chunks actually used, then `done` (used by `/chat/stream`).
+   - Sources are formatted by `_format_sources()`: each retrieved chunk becomes `{ page, snippet }` (page numbers are converted from 0-indexed to 1-indexed; snippets are trimmed to ~300 characters).
+
+### 3.3 API (`app/main.py`)
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/health` | GET | Liveness check, returns `{"status": "ok"}` |
+| `/chat` | POST | Body `{ question }` → full JSON response `{ answer, sources }` |
+| `/chat/stream` | POST | Body `{ question }` → Server-Sent Events stream of `token` / `sources` / `done` events |
+
+CORS is restricted to `FRONTEND_ORIGIN` so only the configured frontend can call the API from a browser.
+
+---
+
+## 4. Frontend (`frontend/`)
+
+**Stack:** Next.js 16 (App Router), React 19, TypeScript, `react-markdown` + `remark-gfm` for rendering answers. No CSS framework — styling is hand-written in `app/globals.css` using CSS custom properties for theming.
+
+```
+frontend/
+├─ app/
+│  ├─ layout.tsx        # Root HTML layout
+│  ├─ page.tsx           # Renders <ChatApp />
+│  └─ globals.css        # All styling, incl. light/dark theme variables
+├─ components/
+│  ├─ ChatApp.tsx        # Top-level state: conversations, active chat, layout shell
+│  ├─ ChatWindow.tsx      # Message list, composer input, starter prompts, calls the API
+│  ├─ MessageBubble.tsx   # Renders one chat message (user or assistant, Markdown for AI)
+│  ├─ SourcesPanel.tsx    # Renders the page/snippet citations under an answer
+│  ├─ HistoryPanel.tsx    # Sidebar: list/search/rename/delete past conversations
+│  └─ ThemeToggle.tsx     # Light/dark mode switch
+├─ lib/
+│  ├─ api.ts              # streamChat(): fetches /chat/stream and parses the SSE payload
+│  └─ history.ts           # Conversation/Message types + localStorage persistence + auto-titling
+├─ .env.local             # NEXT_PUBLIC_API_URL (backend base URL)
+└─ package.json
+```
+
+### 4.1 How the pieces fit together
+
+- **`ChatApp`** is the state owner: it holds the list of saved `conversations`, the `activeId`, and the current `messages`. It auto-saves the active conversation (debounced) to `localStorage` whenever `messages` changes, via `lib/history.ts`. It renders the `HistoryPanel` sidebar plus the main chat column.
+- **`ChatWindow`** owns the composer (textarea + send button), the empty-state starter prompts, and the `ask()` function that:
+  1. appends a user message and an empty assistant message to `messages`,
+  2. calls `streamChat()` from `lib/api.ts`,
+  3. appends incoming tokens to the last message's content as they arrive,
+  4. attaches `sources` to the last message once the sources event is received.
+- **`lib/api.ts`** (`streamChat`) does a `fetch()` POST to `${NEXT_PUBLIC_API_URL}/chat/stream`, reads the response body as a stream, splits it on the SSE `\n\n` delimiter, parses each `data: {...}` line as JSON, and dispatches `onToken` / `onSources` / `onDone` / `onError` callbacks.
+- **`MessageBubble`** renders user messages as plain text and assistant messages as Markdown (via `react-markdown`); while an assistant message has no content yet, it shows an animated "typing" indicator instead.
+- **`SourcesPanel`** renders the `{ page, snippet }` citations returned with the answer, as small cards.
+- **`lib/history.ts`** defines the `Conversation`/`Message` shape, reads/writes them to `localStorage` under a fixed key, and auto-generates a conversation title from the user's first question (stripping filler phrases like "hello", "can you tell me", etc., and truncating to ~48 characters).
+- **`ThemeToggle`** toggles a `data-theme` attribute on `<html>` between `light`/`dark`, with CSS variables in `globals.css` supplying the actual colors; the preference is remembered in `localStorage` and otherwise defaults to the OS preference.
+
+### 4.2 Environment
+
+`frontend/.env.local`:
+```
+NEXT_PUBLIC_API_URL=http://localhost:8000
+```
+This is the only required frontend env var — it tells the browser where the FastAPI backend lives.
+
+---
+
+## 5. Running the app locally
+
+Two terminals — the backend must be running before the frontend can answer questions.
+
+**Terminal 1 — backend:**
+```bash
+cd backend
+# (activate your Python virtual environment)
+pip install -r requirements.txt     # first time only
+# create backend/.env containing: GOOGLE_API_KEY=YOUR_KEY
+uvicorn app.main:app --reload       # serves http://localhost:8000
+```
+
+**Terminal 2 — frontend:**
+```bash
+cd frontend
+npm install                         # first time only
+npm run dev                         # serves http://localhost:3000
+```
+
+Then open **http://localhost:3000** and start asking questions.
+
+- First backend startup builds the FAISS index from the PDF (slower, one-time cost); later startups reuse the cached index unless the PDF content has changed.
+- Swap in your own PDF by replacing `backend/Inox_Consultancy_HR_Policy_Draft.pdf` (keep the filename, or update `PDF_FILE` in `backend/app/config.py`) — the index rebuilds automatically next time the backend starts, because the stored content hash no longer matches.
+
+---
+
+## 6. Project structure (full tree)
+
+```
+RAG Project/
+├─ PROJECT_PLAN.md                        # Original design/extension notes
+├─ readme                                  # This file
+│
+├─ backend/
+│  ├─ app/
+│  │  ├─ main.py                          # FastAPI app: lifespan, CORS, routes
+│  │  ├─ rag_engine.py                     # RAG pipeline: ingest, embed, retrieve, generate
+│  │  ├─ schemas.py                        # Pydantic request/response models
+│  │  └─ config.py                         # Env vars, paths, model + chunking config
+│  ├─ Inox_Consultancy_HR_Policy_Draft.pdf # Source HR policy document
+│  ├─ faiss_store/                         # Persisted FAISS index (auto-built, git-ignored)
+│  ├─ requirements.txt
+│  └─ .env                                 # GOOGLE_API_KEY (not committed)
+│
+└─ frontend/
+   ├─ app/                                 # layout.tsx, page.tsx, globals.css
+   ├─ components/                          # ChatApp, ChatWindow, MessageBubble, SourcesPanel,
+   │                                        # HistoryPanel, ThemeToggle
+   ├─ lib/                                 # api.ts (SSE client), history.ts (localStorage)
+   ├─ .env.local                           # NEXT_PUBLIC_API_URL (not committed)
+   └─ package.json
+```
+
+---
+
+## 7. Key dependencies
+
+**Backend** (`backend/requirements.txt`):
+```
+langchain==1.7.0
+langchain-classic==1.1.0
+langchain-community==0.4.2
+langchain-core==1.9.5
+langchain-text-splitters==1.2.0
+langchain-huggingface==1.3.0
+langchain-google-genai==4.6.0
+sentence-transformers==6.3.0
+google-generativeai==0.8.6
+pypdf==7.4.0
+faiss-cpu==1.16.1
+python-dotenv==1.2.4
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+```
+Versions are pinned deliberately: LangChain 1.x restructured its package layout (chains moved into `langchain-classic`, prompts into `langchain-core`, splitters into `langchain-text-splitters`), so an unpinned install can pull a version whose import paths don't match `rag_engine.py`.
+
+**Frontend** (`frontend/package.json`): `next`, `react`/`react-dom` (v19), `react-markdown` + `remark-gfm` for answer rendering, plus the standard TypeScript/ESLint tooling.
+
+---
+
+## 8. Notes & gotchas
+
+- `faiss_store/` and both `.env` files are git-ignored — never commit API keys or generated indexes.
+- Chat history lives only in the browser's `localStorage` (key `hr-chatbot-history-v1`); clearing site data or switching browsers loses it. Nothing about conversations is stored server-side.
+- `RETRIEVER_K` (in `backend/app/config.py`) controls how many chunks are retrieved per question; `CHUNK_SIZE`/`CHUNK_OVERLAP` control how the PDF is split before embedding — tune these if answers are missing context or retrieving too much noise.
+- Make sure the configured Google API key has access to whichever Gemini model is set in `config.py` — Google periodically deprecates older model names for new API keys.
+- There is currently no Docker setup; the two services run as plain local dev servers. Because they're fully decoupled over HTTP, containerizing each independently later is a straightforward addition.
+
+---
+
+## 9. References
+
+- [LangChain Documentation](https://python.langchain.com/)
+- [FAISS Library](https://github.com/facebookresearch/faiss)
+- [HuggingFace Sentence Transformers](https://www.sbert.net/)
+- [Google Generative AI (Gemini)](https://ai.google.dev/)
+- [FastAPI](https://fastapi.tiangolo.com/)
+- [Next.js](https://nextjs.org/)
